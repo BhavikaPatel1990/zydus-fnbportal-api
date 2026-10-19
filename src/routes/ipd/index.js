@@ -22,6 +22,8 @@ router.get('/health', (req, res) => {
 
 /* PUBLIC ROUTE */
 router.post('/hinaiorders/refresh-orders-job', hinaiOrderController.refreshHinaiOrders);
+router.post('/hinaiorders/auto-carry-forward-job', hinaiOrderController.autoCarryForwardDietJob);
+
 
 /* MIDDLEWARE */
 router.use(authorize);

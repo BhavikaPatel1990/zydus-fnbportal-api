@@ -661,3 +661,32 @@ export const updatePOSiteId = async (req, res) => {
         return handleHinaiOrderError(res, error, 'Failed to update PatientOrder site');
     }
 };
+
+export const autoCarryForwardDiet = async (req, res) => {
+    try {
+        const data = await hinaiOrderService.autoCarryForwardDietOrders(req.body, req.user);
+        const msg = `Auto carry-forward completed. ${data.carried_forward_count} diet(s) carried forward, ${data.skipped_nbm_count} NBM patient(s) and ${data.skipped_diet_change_count} diet change(s) require manual nursing action.`;
+        return response.success(res, msg, data);
+    } catch (error) {
+        console.error('autoCarryForwardDiet controller error:', error);
+        return handleHinaiOrderError(res, error, 'Failed to execute auto carry-forward');
+    }
+};
+
+export const autoCarryForwardDietJob = async (req, res) => {
+    try {
+        const data = await hinaiOrderService.autoCarryForwardDietOrders(req.body, { id: 'AUTO_JOB' });
+        return res.status(200).json({
+            success: true,
+            message: 'Auto carry-forward scheduled job completed successfully',
+            data
+        });
+    } catch (error) {
+        console.error('autoCarryForwardDietJob error:', error);
+        return res.status(500).json({
+            success: false,
+            message: error.message || 'Auto carry-forward job failed'
+        });
+    }
+};
+

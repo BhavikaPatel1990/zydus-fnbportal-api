@@ -59,6 +59,10 @@ router.post('/order-details', checkPermission('FNB_PORTAL', 'READ'), hinaiOrderC
 // Refresh Orders from HINAI
 router.post('/refresh-orders', checkPermission('FNB_PORTAL', 'UPDATE'), hinaiOrderController.refreshHinaiOrders);
 
+// Auto Carry-Forward Diets for Admitted Inpatients
+router.post('/auto-carry-forward', checkPermission('FNB_PORTAL', 'CREATE'), hinaiOrderController.autoCarryForwardDiet);
+
+
 // Get Nursing Remarks
 router.post('/nursing-remarks', checkPermission('FNB_PORTAL', 'NURSING_MENU'), hinaiOrderController.getNursingRemarks);
 

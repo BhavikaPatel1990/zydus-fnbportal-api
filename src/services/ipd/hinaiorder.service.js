@@ -334,6 +334,8 @@ const buildHinaiOrderListRow = ({
     clearance: row.clearance,
     patient_status: row.patient_status || '',
     plan_name: row.plan_name || '',
+    is_auto_carry_forward: po?.created_by === 'AUTO_CARRY_FORWARD' || row.created_by === 'AUTO_CARRY_FORWARD',
+    created_by: po?.created_by || row.created_by || null,
     };
 };
 
@@ -511,7 +513,10 @@ const getUserMap = async (siteId) => {
         const users = await authPrisma.$queryRaw`
             SELECT id, full_name as name, username FROM users
         `;
-        const map = {};
+        const map = {
+            'AUTO_CARRY_FORWARD': 'AUTO CARRY-FORWARD',
+            'AUTO_MIDNIGHT_JOB': 'AUTO CARRY-FORWARD',
+        };
         users.forEach((u) => {
             const id = String(u.id);
             map[id] = u.name || u.username;
@@ -732,11 +737,12 @@ export const upsertHinaiOrder = async (body, jwtUser) => {
     return isBulk ? { total: results.length, data: results } : results[0];
 };
 
-export const getTodayISTRange = () => {
-    const istDateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+export const getTodayISTRange = (targetDate = null) => {
+    const baseDate = targetDate ? new Date(targetDate) : new Date();
+    const istDateStr = baseDate.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     const startOfDay = new Date(`${istDateStr}T00:00:00.000+05:30`);
     const endOfDay = new Date(`${istDateStr}T23:59:59.999+05:30`);
-    return { startOfDay, endOfDay };
+    return { startOfDay, endOfDay, istDateStr };
 };
 
 const getTodayRange = () => {
@@ -4953,3 +4959,364 @@ export const upsertInpatientCensus = async (body, jwtUser) => {
 
     return isBulk ? { total: results.length, data: results } : results[0];
 };
+
+/**
+ * Automatically carries forward patient diet orders for eligible inpatients (S.D., F.D., Liquid Diet)
+ * Excludes N.B.M. patients (which require manual nursing entry).
+ */
+export const autoCarryForwardDietOrders = async (body = {}, jwtUser = null) => {
+    const siteIdParam = getFirstDefined(body, ['site_id', 'siteId']);
+    const targetDateParam = getFirstDefined(body, ['target_date', 'targetDate', 'date']);
+    const isDryRun = Boolean(body.dry_run || body.dryRun);
+
+    const { startOfDay, endOfDay, istDateStr } = getTodayISTRange(targetDateParam);
+
+    let mstId = null;
+    if (siteIdParam) {
+        mstId = await resolveSiteMapping(siteIdParam, 'mst_id');
+    }
+
+    const where = {
+        is_discharge: false,
+        menu: { not: 'EXTRA ORDER' },
+        diet_type: { not: 18894123 }, // exclude extra orders
+        ...(mstId ? { mst_id: BigInt(mstId) } : {}),
+        order_date: { gte: startOfDay, lte: endOfDay }
+    };
+
+    // Fetch all active admitted Hinai orders for the target date
+    const targetDateOrders = await prisma.hinaiOrder.findMany({
+        where,
+        orderBy: [
+            { order_date: 'desc' },
+            { order_id: 'desc' }
+        ],
+        include: {
+            patientOrders: {
+                where: { is_active: true }
+            }
+        }
+    });
+
+    // Deduplicate to get the latest HinaiOrder per patient for the target date
+    const patientMap = new Map();
+    for (const order of targetDateOrders) {
+        if (!patientMap.has(order.patient_id)) {
+            patientMap.set(order.patient_id, order);
+        }
+    }
+
+    // If target date has no orders yet (e.g. following day / tomorrow), carry forward from the preceding day
+    if (patientMap.size === 0) {
+        const previousDayStart = new Date(startOfDay.getTime() - 24 * 60 * 60 * 1000);
+        const previousDayOrders = await prisma.hinaiOrder.findMany({
+            where: {
+                is_discharge: false,
+                menu: { not: 'EXTRA ORDER' },
+                diet_type: { not: 18894123 },
+                order_date: { gte: previousDayStart, lt: startOfDay },
+                ...(mstId ? { mst_id: BigInt(mstId) } : {})
+            },
+            orderBy: [
+                { order_date: 'desc' },
+                { order_id: 'desc' }
+            ]
+        });
+        for (const order of previousDayOrders) {
+            if (!patientMap.has(order.patient_id)) {
+                patientMap.set(order.patient_id, order);
+            }
+        }
+    }
+
+    const SD_DIET_TYPE = 17129481;
+    const FD_DIET_TYPE = 17129494;
+    const LIQUID_DIET_TYPES = [17129492, 17129493, 17129495, 17129496, 17129501, 17129503];
+    const NBM_DIET_TYPE = 17154031;
+
+    // Pre-fetch standard menu times for solid diets (excluding NBM / Additional)
+    const standardMenuTimes = await prisma.menuTime.findMany({
+        where: {
+            is_active: true,
+            description: { notIn: ['NBM BreakDown Time', 'Additional Diet'] }
+        },
+        orderBy: { sort_order: 'asc' }
+    });
+
+    // Track statistics
+    const carriedForward = [];
+    const skippedNbm = [];
+    const alreadyPunched = [];
+    const skippedOther = [];
+
+    // Find current highest order_id in HinaiOrder to generate unique order_ids if needed
+    const highestOrder = await prisma.hinaiOrder.findFirst({
+        orderBy: { order_id: 'desc' },
+        select: { order_id: true }
+    });
+    let currentMaxOrderId = highestOrder?.order_id || 70000000;
+
+    for (const [patientId, latestHinai] of patientMap.entries()) {
+        // 1. Check if patient already has an active PatientOrder or is already marked punched
+        const isAlreadyPunched = latestHinai.status === true || 
+            (latestHinai.patientOrders && latestHinai.patientOrders.length > 0);
+
+        if (isAlreadyPunched) {
+            alreadyPunched.push({
+                patient_id: patientId,
+                patient_name: latestHinai.patient_name,
+                bed_no: latestHinai.bed_no,
+                ward: latestHinai.ward,
+                reason: 'Diet already punched for target date.'
+            });
+            continue;
+        }
+
+        // 2. Check if patient is marked NBM (Nil By Mouth)
+        const isNbm = latestHinai.diet_type === NBM_DIET_TYPE || 
+            (latestHinai.menu && latestHinai.menu.toUpperCase().includes('NBM'));
+
+        if (isNbm) {
+            skippedNbm.push({
+                patient_id: patientId,
+                patient_name: latestHinai.patient_name,
+                bed_no: latestHinai.bed_no,
+                ward: latestHinai.ward,
+                reason: 'Patient marked N.B.M. Requires nursing to specify NBM breakdown time.'
+            });
+            continue;
+        }
+
+        // 3. Check if patient is on eligible diet: S.D., F.D., or Liquid Diet
+        const isSD = latestHinai.diet_type === SD_DIET_TYPE;
+        const isFD = latestHinai.diet_type === FD_DIET_TYPE;
+        const isLiquid = LIQUID_DIET_TYPES.includes(latestHinai.diet_type);
+
+        if (!isSD && !isFD && !isLiquid) {
+            skippedOther.push({
+                patient_id: patientId,
+                patient_name: latestHinai.patient_name,
+                bed_no: latestHinai.bed_no,
+                ward: latestHinai.ward,
+                diet_type: latestHinai.diet_type,
+                reason: 'Diet type not eligible for auto carry-forward.'
+            });
+            continue;
+        }
+
+        // 4. Find if patient had a previous PatientOrder to copy specific remarks/customizations
+        const prevPO = await prisma.patientOrder.findFirst({
+            where: {
+                patient_id: patientId,
+                is_active: true,
+                is_cancelled: false,
+                diet_type: { not: 18894123 },
+                created_at: { lt: startOfDay }
+            },
+            orderBy: { created_at: 'desc' },
+            include: {
+                patientOrderDetails: { where: { is_active: true } },
+                patientOrderLiquids: { where: { is_active: true } }
+            }
+        });
+
+        // For Liquid Diets: only auto-punch if patient has a previous liquid order
+        if (isLiquid) {
+            const hasPrevLiquid = Boolean(prevPO && prevPO.patientOrderLiquids && prevPO.patientOrderLiquids.length > 0);
+            if (!hasPrevLiquid) {
+                skippedOther.push({
+                    patient_id: patientId,
+                    patient_name: latestHinai.patient_name,
+                    bed_no: latestHinai.bed_no,
+                    ward: latestHinai.ward,
+                    diet_type: latestHinai.diet_type,
+                    reason: 'Liquid Diet patient has no previous order. Requires nursing to configure liquid timings.'
+                });
+                continue;
+            }
+        }
+
+        // ELIGIBLE FOR AUTO CARRY-FORWARD!
+        const dietCategory = isLiquid ? 'Liquid Diet' : (isSD ? 'Soft Diet' : 'Full Diet');
+        const dietName = latestHinai.menu || dietCategory;
+
+        if (isDryRun) {
+            carriedForward.push({
+                patient_id: patientId,
+                patient_name: latestHinai.patient_name,
+                bed_no: latestHinai.bed_no,
+                ward: latestHinai.ward,
+                diet_type: latestHinai.diet_type,
+                diet_name: dietName,
+                category: dietCategory,
+                dry_run: true
+            });
+            continue;
+        }
+
+        // Execute DB changes in transaction
+        try {
+            await prisma.$transaction(async (tx) => {
+                // Check if patient already has a regular HinaiOrder for the target date
+                let targetHinai = await tx.hinaiOrder.findFirst({
+                    where: {
+                        patient_id: patientId,
+                        order_date: { gte: startOfDay, lte: endOfDay },
+                        menu: { not: 'EXTRA ORDER' },
+                        diet_type: { not: 18894123 },
+                        is_discharge: false
+                    },
+                    orderBy: { order_id: 'desc' }
+                });
+
+                if (!targetHinai) {
+                    currentMaxOrderId++;
+                    targetHinai = await tx.hinaiOrder.create({
+                        data: {
+                            mst_id: latestHinai.mst_id,
+                            patient_id: latestHinai.patient_id,
+                            mr_no: latestHinai.mr_no,
+                            patient_name: latestHinai.patient_name,
+                            admission_no: latestHinai.admission_no,
+                            admission_at: latestHinai.admission_at,
+                            bed_no: latestHinai.bed_no,
+                            ward: latestHinai.ward,
+                            doctor: latestHinai.doctor,
+                            menu: latestHinai.menu,
+                            menu_detail: latestHinai.menu_detail,
+                            order_date: new Date(),
+                            time_diff: 0,
+                            diet_type: latestHinai.diet_type,
+                            order_id: currentMaxOrderId,
+                            status: true,
+                            is_discharge: false,
+                            nursing_user: 'AUTO_CARRY_FORWARD',
+                            is_diet_change: false,
+                            is_transfer: false,
+                            age_gender: latestHinai.age_gender,
+                            mobile_no: latestHinai.mobile_no,
+                            email: latestHinai.email,
+                            nurse_remark: latestHinai.nurse_remark,
+                            approved_date: new Date(),
+                            diagnosis: latestHinai.diagnosis,
+                            plan_name: latestHinai.plan_name,
+                            created_by: 'AUTO_CARRY_FORWARD',
+                            updated_by: 'AUTO_CARRY_FORWARD',
+                        }
+                    });
+                } else {
+                    await tx.hinaiOrder.update({
+                        where: { order_id: targetHinai.order_id },
+                        data: {
+                            status: true,
+                            updated_by: 'AUTO_CARRY_FORWARD'
+                        }
+                    });
+                }
+
+                // Create PatientOrder
+                const nursingRemark = prevPO?.nursing_remark || latestHinai.nurse_remark || '';
+                const dietRemark = prevPO?.diet_remark || latestHinai.menu_detail || '';
+                const liquidHours = isLiquid ? (prevPO?.liquid_hours || 2) : 0;
+
+                const newPO = await tx.patientOrder.create({
+                    data: {
+                        patient_id: patientId,
+                        diet_type: latestHinai.diet_type,
+                        nursing_remark: nursingRemark,
+                        diet_remark: dietRemark,
+                        dispatched: false,
+                        hinai_order_id: targetHinai.order_id,
+                        is_cancelled: false,
+                        liquid_hours: liquidHours,
+                        mst_id: latestHinai.mst_id,
+                        mail_flag: 0,
+                        created_by: 'AUTO_CARRY_FORWARD',
+                        created_at: new Date()
+                    }
+                });
+
+                // Clone or generate items:
+                if (!isLiquid) {
+                    // Solid diet: S.D. or F.D.
+                    if (prevPO && prevPO.patientOrderDetails?.length > 0) {
+                        // Case A: Clone previous items and remarks
+                        await tx.patientOrderDetail.createMany({
+                            data: prevPO.patientOrderDetails.map(d => ({
+                                po_id: newPO.id,
+                                ptm_id: d.ptm_id,
+                                item_id: d.item_id || 0,
+                                remarks: d.remarks || '',
+                                created_by: 'AUTO_CARRY_FORWARD'
+                            }))
+                        });
+                    } else {
+                        // Case B: Generate standard menu time items with empty remarks
+                        await tx.patientOrderDetail.createMany({
+                            data: standardMenuTimes.map(m => ({
+                                po_id: newPO.id,
+                                ptm_id: m.id,
+                                item_id: 0,
+                                remarks: '',
+                                created_by: 'AUTO_CARRY_FORWARD'
+                            }))
+                        });
+                    }
+                } else {
+                    // Liquid diet
+                    if (prevPO && prevPO.patientOrderLiquids?.length > 0) {
+                        await tx.patientOrderLiquid.createMany({
+                            data: prevPO.patientOrderLiquids
+                                .filter(l => l.liquid_time !== 99)
+                                .map(l => ({
+                                    po_id: newPO.id,
+                                    ptm_id: l.ptm_id,
+                                    liquid_time: l.liquid_time,
+                                    remarks: l.remarks || '',
+                                    created_by: 'AUTO_CARRY_FORWARD'
+                                }))
+                        });
+                    } else {
+                        // Generate standard 2-hourly liquid slots (10 timings)
+                        const liquidSlots = [];
+                        for (let slot = 1; slot <= 10; slot++) {
+                            liquidSlots.push({
+                                po_id: newPO.id,
+                                ptm_id: null,
+                                liquid_time: slot,
+                                remarks: latestHinai.nurse_remark || latestHinai.menu_detail || 'LIQUIDS',
+                                created_by: 'AUTO_CARRY_FORWARD'
+                            });
+                        }
+                        await tx.patientOrderLiquid.createMany({ data: liquidSlots });
+                    }
+                }
+            });
+
+            carriedForward.push({
+                patient_id: patientId,
+                patient_name: latestHinai.patient_name,
+                bed_no: latestHinai.bed_no,
+                ward: latestHinai.ward,
+                diet_type: latestHinai.diet_type,
+                diet_name: dietName,
+                category: dietCategory
+            });
+        } catch (err) {
+            console.error(`Failed to auto carry-forward diet for patient ${patientId}:`, err.message);
+        }
+    }
+
+    return {
+        target_date: istDateStr,
+        total_admitted_patients: patientMap.size,
+        carried_forward_count: carriedForward.length,
+        skipped_nbm_count: skippedNbm.length,
+        skipped_other_count: skippedOther.length,
+        already_punched_count: alreadyPunched.length,
+        carried_forward: carriedForward,
+        skipped_nbm: skippedNbm,
+        skipped_other: skippedOther
+    };
+};
+
