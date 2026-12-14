@@ -334,7 +334,6 @@ const buildHinaiOrderListRow = ({
     clearance: row.clearance,
     patient_status: row.patient_status || '',
     plan_name: row.plan_name || '',
-    is_auto_carry_forward: po?.created_by === 'AUTO_CARRY_FORWARD' || row.created_by === 'AUTO_CARRY_FORWARD',
     created_by: po?.created_by || row.created_by || null,
     };
 };
@@ -513,10 +512,7 @@ const getUserMap = async (siteId) => {
         const users = await authPrisma.$queryRaw`
             SELECT id, full_name as name, username FROM users
         `;
-        const map = {
-            'AUTO_CARRY_FORWARD': 'AUTO CARRY-FORWARD',
-            'AUTO_MIDNIGHT_JOB': 'AUTO CARRY-FORWARD',
-        };
+        const map = {};
         users.forEach((u) => {
             const id = String(u.id);
             map[id] = u.name || u.username;
@@ -4961,10 +4957,70 @@ export const upsertInpatientCensus = async (body, jwtUser) => {
 };
 
 /**
+ * Finds the most recent active, non-cancelled PatientOrder for auto carry-forward.
+ * Historical/migrated records may have is_cancelled = null, so both false and null are accepted.
+ */
+const findPreviousCarryForwardOrder = async (
+    patientId,
+    { isLiquid, endOfDay, liquidDietTypes, nbmDietType }
+) => {
+    const baseWhere = {
+        patient_id: patientId,
+        is_active: true,
+        OR: [{ is_cancelled: false }, { is_cancelled: null }],
+        ...(endOfDay ? { created_at: { lte: endOfDay } } : {}),
+    };
+
+    if (isLiquid) {
+        return prisma.patientOrder.findFirst({
+            where: {
+                ...baseWhere,
+                diet_type: { in: liquidDietTypes },
+                patientOrderLiquids: { some: { is_active: true } },
+            },
+            orderBy: [
+                { created_at: 'desc' },
+                { updated_at: 'desc' },
+            ],
+            include: {
+                patientOrderLiquids: { where: { is_active: true } },
+            },
+        });
+    }
+
+    const candidates = await prisma.patientOrder.findMany({
+        where: {
+            ...baseWhere,
+            diet_type: { notIn: [18894123, nbmDietType, ...liquidDietTypes] },
+            patientOrderDetails: { some: { is_active: true } },
+        },
+        orderBy: [
+            { created_at: 'desc' },
+            { updated_at: 'desc' },
+        ],
+        take: 5,
+        include: {
+            patientOrderDetails: { where: { is_active: true } },
+        },
+    });
+
+    // Prefer the latest solid-diet order that actually has populated kitchen menu remarks
+    return (
+        candidates.find((po) =>
+            po.patientOrderDetails.some((d) => (d.remarks || '').trim() !== '')
+        ) ||
+        candidates[0] ||
+        null
+    );
+};
+
+/**
  * Automatically carries forward patient diet orders for eligible inpatients (S.D., F.D., Liquid Diet)
  * Excludes N.B.M. patients (which require manual nursing entry).
  */
 export const autoCarryForwardDietOrders = async (body = {}, jwtUser = null) => {
+    const rawAuditUserId = getAuditUserId(jwtUser);
+    const auditUserId = rawAuditUserId && rawAuditUserId !== 'AUTO_JOB' ? String(rawAuditUserId) : null;
     const siteIdParam = getFirstDefined(body, ['site_id', 'siteId']);
     const targetDateParam = getFirstDefined(body, ['target_date', 'targetDate', 'date']);
     const isDryRun = Boolean(body.dry_run || body.dryRun);
@@ -5105,19 +5161,11 @@ export const autoCarryForwardDietOrders = async (body = {}, jwtUser = null) => {
         }
 
         // 4. Find if patient had a previous PatientOrder to copy specific remarks/customizations
-        const prevPO = await prisma.patientOrder.findFirst({
-            where: {
-                patient_id: patientId,
-                is_active: true,
-                is_cancelled: false,
-                diet_type: { not: 18894123 },
-                created_at: { lt: startOfDay }
-            },
-            orderBy: { created_at: 'desc' },
-            include: {
-                patientOrderDetails: { where: { is_active: true } },
-                patientOrderLiquids: { where: { is_active: true } }
-            }
+        const prevPO = await findPreviousCarryForwardOrder(patientId, {
+            isLiquid,
+            endOfDay,
+            liquidDietTypes: LIQUID_DIET_TYPES,
+            nbmDietType: NBM_DIET_TYPE
         });
 
         // For Liquid Diets: only auto-punch if patient has a previous liquid order
@@ -5190,7 +5238,7 @@ export const autoCarryForwardDietOrders = async (body = {}, jwtUser = null) => {
                             order_id: currentMaxOrderId,
                             status: true,
                             is_discharge: false,
-                            nursing_user: 'AUTO_CARRY_FORWARD',
+                            nursing_user: latestHinai.nursing_user || jwtUser?.username || 'api_user',
                             is_diet_change: false,
                             is_transfer: false,
                             age_gender: latestHinai.age_gender,
@@ -5200,8 +5248,8 @@ export const autoCarryForwardDietOrders = async (body = {}, jwtUser = null) => {
                             approved_date: new Date(),
                             diagnosis: latestHinai.diagnosis,
                             plan_name: latestHinai.plan_name,
-                            created_by: 'AUTO_CARRY_FORWARD',
-                            updated_by: 'AUTO_CARRY_FORWARD',
+                            created_by: auditUserId,
+                            updated_by: auditUserId,
                         }
                     });
                 } else {
@@ -5209,13 +5257,13 @@ export const autoCarryForwardDietOrders = async (body = {}, jwtUser = null) => {
                         where: { order_id: targetHinai.order_id },
                         data: {
                             status: true,
-                            updated_by: 'AUTO_CARRY_FORWARD'
+                            updated_by: auditUserId
                         }
                     });
                 }
 
                 // Create PatientOrder
-                const nursingRemark = prevPO?.nursing_remark || latestHinai.nurse_remark || '';
+                const nursingRemark = latestHinai.nurse_remark || prevPO?.nursing_remark || '';
                 const dietRemark = prevPO?.diet_remark || latestHinai.menu_detail || '';
                 const liquidHours = isLiquid ? (prevPO?.liquid_hours || 2) : 0;
 
@@ -5231,37 +5279,36 @@ export const autoCarryForwardDietOrders = async (body = {}, jwtUser = null) => {
                         liquid_hours: liquidHours,
                         mst_id: latestHinai.mst_id,
                         mail_flag: 0,
-                        created_by: 'AUTO_CARRY_FORWARD',
+                        created_by: auditUserId,
                         created_at: new Date()
                     }
                 });
 
                 // Clone or generate items:
                 if (!isLiquid) {
-                    // Solid diet: S.D. or F.D.
-                    if (prevPO && prevPO.patientOrderDetails?.length > 0) {
-                        // Case A: Clone previous items and remarks
-                        await tx.patientOrderDetail.createMany({
-                            data: prevPO.patientOrderDetails.map(d => ({
-                                po_id: newPO.id,
-                                ptm_id: d.ptm_id,
-                                item_id: d.item_id || 0,
-                                remarks: d.remarks || '',
-                                created_by: 'AUTO_CARRY_FORWARD'
-                            }))
-                        });
-                    } else {
-                        // Case B: Generate standard menu time items with empty remarks
-                        await tx.patientOrderDetail.createMany({
-                            data: standardMenuTimes.map(m => ({
+                    // Solid diet: S.D. or F.D. — preserve all standard meal slots and copy remarks from previous order by ptm_id
+                    const prevDetailByPtmId = new Map();
+                    if (prevPO?.patientOrderDetails?.length > 0) {
+                        for (const d of prevPO.patientOrderDetails) {
+                            const existing = prevDetailByPtmId.get(d.ptm_id);
+                            if (!existing || ((d.remarks || '').trim() && !(existing.remarks || '').trim())) {
+                                prevDetailByPtmId.set(d.ptm_id, d);
+                            }
+                        }
+                    }
+
+                    await tx.patientOrderDetail.createMany({
+                        data: standardMenuTimes.map(m => {
+                            const prevDetail = prevDetailByPtmId.get(m.id);
+                            return {
                                 po_id: newPO.id,
                                 ptm_id: m.id,
-                                item_id: 0,
-                                remarks: '',
-                                created_by: 'AUTO_CARRY_FORWARD'
-                            }))
-                        });
-                    }
+                                item_id: prevDetail?.item_id || 0,
+                                remarks: prevDetail?.remarks || '',
+                                created_by: auditUserId
+                            };
+                        })
+                    });
                 } else {
                     // Liquid diet
                     if (prevPO && prevPO.patientOrderLiquids?.length > 0) {
@@ -5273,7 +5320,7 @@ export const autoCarryForwardDietOrders = async (body = {}, jwtUser = null) => {
                                     ptm_id: l.ptm_id,
                                     liquid_time: l.liquid_time,
                                     remarks: l.remarks || '',
-                                    created_by: 'AUTO_CARRY_FORWARD'
+                                    created_by: auditUserId
                                 }))
                         });
                     } else {
@@ -5285,7 +5332,7 @@ export const autoCarryForwardDietOrders = async (body = {}, jwtUser = null) => {
                                 ptm_id: null,
                                 liquid_time: slot,
                                 remarks: latestHinai.nurse_remark || latestHinai.menu_detail || 'LIQUIDS',
-                                created_by: 'AUTO_CARRY_FORWARD'
+                                created_by: auditUserId
                             });
                         }
                         await tx.patientOrderLiquid.createMany({ data: liquidSlots });
