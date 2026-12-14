@@ -5262,9 +5262,9 @@ export const autoCarryForwardDietOrders = async (body = {}, jwtUser = null) => {
                     });
                 }
 
-                // Create PatientOrder
-                const nursingRemark = latestHinai.nurse_remark || prevPO?.nursing_remark || '';
-                const dietRemark = prevPO?.diet_remark || latestHinai.menu_detail || '';
+                // Create PatientOrder — use current HinaiOrder nursing_remark only, and leave Dietitian Protocol (diet_remark) empty
+                const nursingRemark = latestHinai.nurse_remark || '';
+                const dietRemark = '';
                 const liquidHours = isLiquid ? (prevPO?.liquid_hours || 2) : 0;
 
                 const newPO = await tx.patientOrder.create({
