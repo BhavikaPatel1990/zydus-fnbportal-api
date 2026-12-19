@@ -11,3 +11,6 @@ Zydus_FNB_Portal_API.postman_collection.json
 /docs
 phpcode/*
 requirement.md
+migration_checkpoint.json
+migration_skipped.log
+mysql_postres.js

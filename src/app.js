@@ -99,4 +99,27 @@ app.use((err, req, res, next) => {
 // Start server
 app.listen(PORT, () => {
     console.log(`FNB Portal API is running on ${process.env.BASE_URL}`);
+
+    // Disabled automatic midnight carry-forward — auto-punch now runs only when triggered manually via UI click.
+    // Uncomment below to re-enable daily midnight auto carry-forward (00:01–00:05 AM IST):
+    // let lastAutoCarryForwardDate = null;
+    // setInterval(async () => {
+    //     try {
+    //         const istDateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    //         const istTimeStr = new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata' });
+    //         const [hour, minute] = istTimeStr.split(':').map(Number);
+    //
+    //         // Trigger between 00:01 and 00:05 AM IST once per day
+    //         if (hour === 0 && minute >= 1 && minute <= 5 && lastAutoCarryForwardDate !== istDateStr) {
+    //             lastAutoCarryForwardDate = istDateStr;
+    //             console.log(`[SCHEDULED JOB] Running midnight auto carry-forward for ${istDateStr}...`);
+    //             const { autoCarryForwardDietOrders } = await import('./services/ipd/hinaiorder.service.js');
+    //             const result = await autoCarryForwardDietOrders({ target_date: istDateStr });
+    //             console.log(`[SCHEDULED JOB] Midnight auto carry-forward complete: ${result.carried_forward_count} diets carried forward.`);
+    //         }
+    //     } catch (schedErr) {
+    //         console.error('[SCHEDULED JOB] Midnight scheduler error:', schedErr.message);
+    //     }
+    // }, 60000);
 });
+
